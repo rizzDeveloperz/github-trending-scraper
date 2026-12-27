@@ -157,7 +157,7 @@ export function parseHtml(html, baseUrl, limit = DEFAULT_LIMIT) {
       }
       const description = stripTags(block).replace(title, "").slice(0, 400);
       return { title: stripTags(title), url, description };
-    }).filter((item) => item.title || item.url);
+    }).filter((item) => item.title || item.url).slice(0, Math.max(0, Number(limit) || DEFAULT_LIMIT));
   }
 
   const pageTitle = firstText(html, /<title[^>]*>([\s\S]*?)<\/title>/i) || "Halaman";
