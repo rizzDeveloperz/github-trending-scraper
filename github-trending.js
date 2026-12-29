@@ -9,9 +9,18 @@
  * Credit: rizzDeveloperz — https://github.com/rizzDeveloperz
  */
 
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_LIMIT = 10;
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function normalizeLimit(value, fallback = DEFAULT_LIMIT) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.max(0, Math.floor(number));
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -82,12 +91,20 @@ function attr(block, regex) {
 
 const SOURCE_URL = "https://github.com/trending";
 
-function buildUrl(query) {
-  const value = String(query || "").trim();
-  if (!value) return SOURCE_URL;
-  const separator = SOURCE_URL.includes("?") ? "&" : "?";
-  return `${SOURCE_URL}${separator}query=${encodeURIComponent(value)}`;
-}
+const JSONLD_SKIP_TYPES = new Set([
+  "website",
+  "organization",
+  "webpage",
+  "breadcrumblist",
+  "itemlist",
+  "listitem",
+  "searchaction",
+  "entrypoint",
+  "readaction",
+  "imageobject",
+  "person",
+  "corporation"
+]);
 
 function extractJsonLd(html) {
   const scripts = [...String(html || "").matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)]
@@ -101,10 +118,26 @@ function extractJsonLd(html) {
     }
     if (!value || typeof value !== "object") return;
 
-    if (value.name || value.url || value.offers) {
-      const price = value.offers?.price ?? value.offers?.lowPrice ?? "";
+    const rawType = value["@type"];
+    const types = (Array.isArray(rawType) ? rawType : [rawType])
+      .filter(Boolean)
+      .map((type) => String(type).toLowerCase());
+    const title = value.name || value.headline || value.title || "";
+    const skip = types.some((type) => JSONLD_SKIP_TYPES.has(type));
+
+    if (!skip && (title || value.url || value.offers)) {
+      const offers = Array.isArray(value.offers) ? value.offers : [value.offers];
+      let price = value.price ?? "";
+      for (const offer of offers) {
+        if (!offer || typeof offer !== "object") continue;
+        const candidate = offer.price ?? offer.lowPrice;
+        if (candidate !== undefined && candidate !== null && candidate !== "") {
+          price = candidate;
+          break;
+        }
+      }
       output.push({
-        title: String(value.name || ""),
+        title: String(title),
         url: value.url || "",
         description: stripTags(value.description || ""),
         price: price === undefined || price === null ? "" : String(price),
@@ -112,7 +145,7 @@ function extractJsonLd(html) {
       });
     }
 
-    for (const key of ["@graph", "mainEntity", "itemListElement", "itemListElements", "mainEntityOfPage"]) {
+    for (const key of ["@graph", "mainEntity", "itemListElement", "itemListElements", "mainEntityOfPage", "item"]) {
       if (value[key]) collect(value[key]);
     }
   }
@@ -136,7 +169,7 @@ function firstAttr(block, pattern) {
 
 export function parseHtml(html, baseUrl, limit = DEFAULT_LIMIT) {
   const jsonLd = extractJsonLd(html);
-  if (jsonLd.length) return jsonLd.slice(0, Math.max(0, Number(limit) || DEFAULT_LIMIT));
+  if (jsonLd.length) return jsonLd.slice(0, normalizeLimit(limit));
 
   const blocks = [...String(html || "").matchAll(/<article[\s>][\s\S]*?<\/article>/gi)]
     .map((match) => match[0]);
@@ -157,7 +190,7 @@ export function parseHtml(html, baseUrl, limit = DEFAULT_LIMIT) {
       }
       const description = stripTags(block).replace(title, "").slice(0, 400);
       return { title: stripTags(title), url, description };
-    }).filter((item) => item.title || item.url).slice(0, Math.max(0, Number(limit) || DEFAULT_LIMIT));
+    }).filter((item) => item.title || item.url).slice(0, normalizeLimit(limit));
   }
 
   const pageTitle = firstText(html, /<title[^>]*>([\s\S]*?)<\/title>/i) || "Halaman";
@@ -165,11 +198,11 @@ export function parseHtml(html, baseUrl, limit = DEFAULT_LIMIT) {
     title: stripTags(pageTitle),
     url: baseUrl,
     description: stripTags(html).slice(0, 500)
-  }];
+  }].slice(0, normalizeLimit(limit));
 }
 
-export async function scrape({ limit = DEFAULT_LIMIT, query = "", timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
-  const url = buildUrl(query);
+export async function scrape({ limit = DEFAULT_LIMIT, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  const url = SOURCE_URL;
   const text = await fetchText(url, { timeoutMs });
   return parseHtml(text, url, limit);
 }
@@ -177,10 +210,9 @@ export async function scrape({ limit = DEFAULT_LIMIT, query = "", timeoutMs = DE
 function printHelp() {
   console.log(`
 Usage:
-  node github-trending.js [--query "text"] [--limit 10] [--text]
+  node github-trending.js [--limit 10] [--text]
 
 Options:
-  --query Kata kunci pencarian (opsional; tergantung sumber)
   --limit N    Jumlah item maksimum (default 10)
   --text       Tampilkan teks manusiawi; default JSON
   --help       Tampilkan bantuan
@@ -189,6 +221,10 @@ Options:
 
 function printItems(items, asText) {
   if (asText) {
+    if (items.length === 0) {
+      console.log("Tidak ada hasil.");
+      return;
+    }
     for (const [index, item] of items.entries()) {
       console.log(`${index + 1}. ${item.title || "(tanpa judul)"}`);
       if (item.url) console.log(`   URL: ${item.url}`);
@@ -202,16 +238,13 @@ function printItems(items, asText) {
 }
 
 function parseOptions(argv) {
-  const options = { command: null, query: "", limit: DEFAULT_LIMIT, json: !argv.includes("--text") };
+  const options = { command: null, limit: DEFAULT_LIMIT, json: !argv.includes("--text") };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--json") options.json = true;
     else if (arg === "--text") options.json = false;
-    else if (arg === "--query") {
-      options.query = String(argv[index + 1] || "");
-      index += 1;
-    } else if (arg === "--limit") {
-      options.limit = Math.max(0, Number(argv[index + 1]) || DEFAULT_LIMIT);
+    else if (arg === "--limit") {
+      options.limit = normalizeLimit(argv[index + 1]);
       index += 1;
     } else if (!arg.startsWith("--")) {
       if (!options.command) options.command = arg;
@@ -227,7 +260,7 @@ async function main() {
     return;
   }
   try {
-    const items = await scrape({ limit: options.limit, query: options.query });
+    const items = await scrape({ limit: options.limit });
     printItems(items, !options.json);
   } catch (error) {
     if (options.json) console.error(JSON.stringify({ error: error.message }, null, 2));
@@ -236,5 +269,5 @@ async function main() {
   }
 }
 
-const invokedDirectly = process.argv[1] && import.meta.url === `file://${process.argv[1].replace(/\.\//g, "/")}`;
+const invokedDirectly = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly) main();
